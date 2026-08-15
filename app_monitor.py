@@ -3,9 +3,8 @@ import streamlit.components.v1 as components
 import psutil
 import pandas as pd
 import hashlib
-import ipaddress
-import urllib.request
-import json
+from IPy import IP  # Substitui ipaddress para suporte a mais tipos de IPs
+import requests
 
 # --- CONFIGURAÇÃO DA PÁGINA WEB ---
 st.set_page_config(
@@ -21,12 +20,8 @@ DEFAULT_PASS_HASH = "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab44
 
 def verify_credentials(username, password):
     password_hash = hashlib.sha256(password.encode()).hexdigest()
-    if "credentials" in st.secrets:
-        valid_user = st.secrets["credentials"].get("username", DEFAULT_USER)
-        valid_hash = st.secrets["credentials"].get("password_hash", DEFAULT_PASS_HASH)
-    else:
-        valid_user = DEFAULT_USER
-        valid_hash = DEFAULT_PASS_HASH
+    valid_user = DEFAULT_USER
+    valid_hash = DEFAULT_PASS_HASH
 
     return username == valid_user and password_hash == valid_hash
 
@@ -114,89 +109,57 @@ def inject_client_collector():
             clientData.country = "N/A";
         }
 
-        // Armazena no localStorage do navegador e envia via parâmetro
-        const encodedData = encodeURIComponent(JSON.stringify(clientData));
-        window.top.location.search = '?client_collected=true&data=' + encodedData;
+        const params = new URLSearchParams(clientData).toString();
+        window.location.search = `?${params}&client_collected=true`;
     }
-
+    
     collectAndSendMetrics();
     </script>
     """
-    components.html(js_code, height=0)
+    st.markdown(js_code, unsafe_allow_html=True)
 
-def get_client_device_data():
-    """Lê os dados do cliente capturados e limpa os parâmetros de URL."""
-    query_params = st.query_params
+def get_client_data():
+    url_params = st.query_params
+    client_data = {}
+    for key, value in url_params.items():
+        if isinstance(value, list):
+            client_data[key] = value[0]
+    return client_data
+
+# --- DASHBOARD PRINCIPAL ---
+def dashboard_page():
+    st.sidebar.title("⚡ SysMonitor Client")
+    st.sidebar.markdown(f"**Usuário Conectado:** `{st.session_state.get('username', 'Admin')}`")
     
-    if "data" in query_params:
-        try:
-            raw_data = query_params["data"]
-            client_data = json.loads(raw_data)
-            st.session_state['client_data'] = client_data
-            # Limpa os parâmetros de URL mantendo os dados no session_state
-            st.query_params.clear()
-            return client_data
-        except Exception:
-            pass
+    st.sidebar.divider()
+    st.sidebar.subheader("⚙️ Opções")
+    if st.sidebar.button("🔄 Atualizar Métricas do Cliente", use_container_width=True):
+        if 'client_data' in st.session_state:
+            del st.session_state['client_data']
+        st.experimental_rerun()
 
-    return st.session_state.get('client_data', {})
+    st.sidebar.divider()
+    st.sidebar.button("🚪 Encerrar Sessão", on_click=logout, use_container_width=True)
 
-# --- RECONHECIMENTO DE AMBIENTE DO CLIENTE ---
-def analyze_client_environment(ip_address):
-    try:
-        ip = ipaddress.ip_address(ip_address)
-        if ip.is_loopback:
-            return "Localhost / Desenvolvimento Local", "💻"
-        elif ip.is_private:
-            if ip_address.startswith("192.168."):
-                return "Rede Doméstica / SOHO", "🏠"
-            elif ip_address.startswith("10."):
-                return "Rede Corporativa / Enterprise", "🏢"
-            elif ip_address.startswith("172."):
-                return "Rede Corporativa / Sub-rede Virtual", "🏭"
-            return "Rede Privada Local", "🔒"
-        elif ip.is_global:
-            return "Conexão Externa / WAN / Provedor de Internet", "🌐"
-        return "Ambiente Desconhecido", "❓"
-    except Exception:
-        return "Conexão Externa / WAN", "🌐"
+    st.title("📱 Painel de Monitoramento do Dispositivo Conectado")
+    st.caption("Visão adaptativa focada na interface de rede e recursos do dispositivo do usuário logado.")
+    
+    st.divider()
 
-# --- COMPONENTES DE VISUALIZAÇÃO DO DISPOSITIVO CLIENTE ---
-def render_client_device_dashboard(client_data):
-    st.subheader("📱 Dispositivo e Rede do Cliente Conectado")
-    st.info("Métricas coletadas diretamente do navegador e da interface do dispositivo que efetuou o login.")
-
-    if not client_data or not isinstance(client_data, dict):
-        st.warning("🔄 Coletando métricas do dispositivo do cliente... Aguarde um instante.")
+    # Obtém dados da sessão ou da URL
+    client_data = get_client_data()
+    if not client_data:
         inject_client_collector()
-        return
-
-    # Mapeamento do Ambiente
-    client_ip = client_data.get("clientPublicIp", "N/A")
-    env_type, env_icon = analyze_client_environment(client_ip)
-
-    st.markdown(f"#### {env_icon} Contexto do Local do Cliente: **{env_type}**")
-
-    # Métricas de Rede do Cliente
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("IP de Conexão do Cliente", client_ip)
-    col2.metric("Tipo de Rede (Browser)", str(client_data.get("networkType", "N/A")).upper())
-    col3.metric("Banda Estimada (Downlink)", f"{client_data.get('downlinkMbps', 'N/A')} Mbps")
-    col4.metric("Latência RTT", f"{client_data.get('rttMs', 'N/A')} ms")
+    else:
+        render_client_device_dashboard(client_data)
 
     st.divider()
+    
+    # Exibe métricas secundárias do servidor
+    render_server_metrics()
 
-    # Hardware e Recursos do Dispositivo Cliente
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Núcleos CPU (Dispositivo)", client_data.get("logicalCores", "N/A"))
-    c2.metric("RAM Estimada (Dispositivo)", f"{client_data.get('deviceMemoryGB', 'N/A')} GB")
-    c3.metric("Resolução da Tela", f"{client_data.get('screenWidth', 'N/A')}x{client_data.get('screenHeight', 'N/A')}")
-    c4.metric("Modo Economia de Dados", client_data.get("saveData", "Inativo"))
-
-    st.divider()
-
-    # Detalhes de Localização do Provedor e Sistema Operacional
-    st.subheader("🌐 Detalhes do Provedor e Sistema do Cliente")
+def render_client_device_dashboard(client_data):
+    st.subheader("📱 Detalhes do Dispositivo Conectado")
     info_df = pd.DataFrame([
         {"Parâmetro": "Provedor / Organização", "Valor": client_data.get("org", "N/A")},
         {"Parâmetro": "Cidade / Região", "Valor": f"{client_data.get('city', 'N/A')} / {client_data.get('region', 'N/A')}"},
@@ -220,37 +183,6 @@ def render_server_metrics():
             c3.metric("RAM Livre (Servidor)", f"{memory.available / (1024**2):.2f} MB")
         except Exception as e:
             st.error(f"Erro ao acessar métricas do servidor: {e}")
-
-# --- DASHBOARD PRINCIPAL ---
-def dashboard_page():
-    st.sidebar.title("⚡ SysMonitor Client")
-    st.sidebar.markdown(f"**Usuário Conectado:** `{st.session_state.get('username', 'Admin')}`")
-    
-    st.sidebar.divider()
-    st.sidebar.subheader("⚙️ Opções")
-    if st.sidebar.button("🔄 Atualizar Métricas do Cliente", use_container_width=True):
-        if 'client_data' in st.session_state:
-            del st.session_state['client_data']
-        st.rerun()
-
-    st.sidebar.divider()
-    st.sidebar.button("🚪 Encerrar Sessão", on_click=logout, use_container_width=True)
-
-    st.title("📱 Painel de Monitoramento do Dispositivo Conectado")
-    st.caption("Visão adaptativa focada na interface de rede e recursos do dispositivo do usuário logado.")
-    
-    st.divider()
-
-    # Obtém dados da sessão ou da URL
-    client_data = get_client_device_data()
-
-    # Renderiza o painel centrado no cliente logado
-    render_client_device_dashboard(client_data)
-
-    st.divider()
-    
-    # Exibe métricas secundárias do servidor
-    render_server_metrics()
 
 # --- ROTEAMENTO E INICIALIZAÇÃO ---
 def main():
