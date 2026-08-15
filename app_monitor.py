@@ -1,10 +1,8 @@
 import streamlit as st
 import streamlit.components.v1 as components
 import psutil
-import socket
 import pandas as pd
 import hashlib
-import time
 import ipaddress
 import urllib.request
 import json
@@ -67,14 +65,23 @@ def login_page():
 def logout():
     st.session_state['authenticated'] = False
     st.session_state['username'] = None
+    if 'client_data' in st.session_state:
+        del st.session_state['client_data']
     st.rerun()
 
-# --- MÓDULO DE CAPTURA DO DISPOSITIVO CLIENTE (JAVASCRIPT) ---
-def capture_client_device_data():
-    """Injeta JavaScript no navegador do cliente para coletar os dados reais da interface/hardware do dispositivo logado."""
+# --- COLETOR DE DADOS DO CLIENTE VIA JAVASCRIPT NATIVO ---
+def inject_client_collector():
+    """Injeta JavaScript nativo para obter dados do navegador e envia de volta ao servidor via URL query string."""
     js_code = """
     <script>
-    async function collectClientMetrics() {
+    async function collectAndSendMetrics() {
+        const urlParams = new URLSearchParams(window.location.search);
+        
+        // Evita loop infinito de reload se já tivermos capturado
+        if (urlParams.has('client_collected')) {
+            return;
+        }
+
         const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || {};
         
         let clientData = {
@@ -91,7 +98,6 @@ def capture_client_device_data():
             saveData: connection.saveData ? "Ativo" : "Inativo"
         };
 
-        // Tenta obter IP público e informações de geolocalização do cliente
         try {
             const ipRes = await fetch('https://ipapi.co/json/');
             const ipData = await ipRes.json();
@@ -108,17 +114,32 @@ def capture_client_device_data():
             clientData.country = "N/A";
         }
 
-        // Envia os dados para a janela pai (Streamlit Session State)
-        window.parent.postMessage({
-            type: "streamlit:setComponentValue",
-            value: clientData
-        }, "*");
+        // Armazena no localStorage do navegador e envia via parâmetro
+        const encodedData = encodeURIComponent(JSON.stringify(clientData));
+        window.top.location.search = '?client_collected=true&data=' + encodedData;
     }
 
-    collectClientMetrics();
+    collectAndSendMetrics();
     </script>
     """
-    return components.html(js_code, height=0)
+    components.html(js_code, height=0)
+
+def get_client_device_data():
+    """Lê os dados do cliente capturados e limpa os parâmetros de URL."""
+    query_params = st.query_params
+    
+    if "data" in query_params:
+        try:
+            raw_data = query_params["data"]
+            client_data = json.loads(raw_data)
+            st.session_state['client_data'] = client_data
+            # Limpa os parâmetros de URL mantendo os dados no session_state
+            st.query_params.clear()
+            return client_data
+        except Exception:
+            pass
+
+    return st.session_state.get('client_data', {})
 
 # --- RECONHECIMENTO DE AMBIENTE DO CLIENTE ---
 def analyze_client_environment(ip_address):
@@ -145,8 +166,9 @@ def render_client_device_dashboard(client_data):
     st.subheader("📱 Dispositivo e Rede do Cliente Conectado")
     st.info("Métricas coletadas diretamente do navegador e da interface do dispositivo que efetuou o login.")
 
-    if not client_data:
-        st.warning("🔄 Coletando métricas do dispositivo do cliente... Aguarde um segundo.")
+    if not client_data or not isinstance(client_data, dict):
+        st.warning("🔄 Coletando métricas do dispositivo do cliente... Aguarde um instante.")
+        inject_client_collector()
         return
 
     # Mapeamento do Ambiente
@@ -168,7 +190,7 @@ def render_client_device_dashboard(client_data):
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Núcleos CPU (Dispositivo)", client_data.get("logicalCores", "N/A"))
     c2.metric("RAM Estimada (Dispositivo)", f"{client_data.get('deviceMemoryGB', 'N/A')} GB")
-    c3.metric("Resolução da Tela", f"{client_data.get('screenWidth')}x{client_data.get('screenHeight')}")
+    c3.metric("Resolução da Tela", f"{client_data.get('screenWidth', 'N/A')}x{client_data.get('screenHeight', 'N/A')}")
     c4.metric("Modo Economia de Dados", client_data.get("saveData", "Inativo"))
 
     st.divider()
@@ -207,6 +229,8 @@ def dashboard_page():
     st.sidebar.divider()
     st.sidebar.subheader("⚙️ Opções")
     if st.sidebar.button("🔄 Atualizar Métricas do Cliente", use_container_width=True):
+        if 'client_data' in st.session_state:
+            del st.session_state['client_data']
         st.rerun()
 
     st.sidebar.divider()
@@ -217,8 +241,8 @@ def dashboard_page():
     
     st.divider()
 
-    # Executa injeção JavaScript para obter dados do cliente
-    client_data = capture_client_device_data()
+    # Obtém dados da sessão ou da URL
+    client_data = get_client_device_data()
 
     # Renderiza o painel centrado no cliente logado
     render_client_device_dashboard(client_data)
