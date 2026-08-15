@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import psutil
 import socket
 import pandas as pd
@@ -6,10 +7,11 @@ import hashlib
 import time
 import ipaddress
 import urllib.request
+import json
 
 # --- CONFIGURAÇÃO DA PÁGINA WEB ---
 st.set_page_config(
-    page_title="SysMonitor Adaptive Enterprise",
+    page_title="SysMonitor Client-Adaptive Enterprise",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -46,7 +48,7 @@ def login_page():
     
     with col2:
         st.markdown("<h2 style='text-align: center;'>⚡ SysMonitor Web</h2>", unsafe_allow_html=True)
-        st.markdown("<p style='text-align: center; color: gray;'>Painel de Gestão e Performance de Infraestrutura Adaptativa</p>", unsafe_allow_html=True)
+        st.markdown("<p style='text-align: center; color: gray;'>Monitoramento Adaptativo do Dispositivo Conectado</p>", unsafe_allow_html=True)
         
         with st.form("web_login_form"):
             username = st.text_input("👤 Usuário", placeholder="Digite seu usuário")
@@ -67,201 +69,164 @@ def logout():
     st.session_state['username'] = None
     st.rerun()
 
-# --- MÓDULO ADAPTATIVO DE RECONHECIMENTO DE AMBIENTE E REDE ---
-def get_public_ip():
-    """Obtém o IP público para mapeamento de localização/origem externa."""
-    try:
-        req = urllib.request.Request("https://api.ipify.org", headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=3) as response:
-            return response.read().decode('utf-8')
-    except Exception:
-        return "Indisponível (Sem acesso externo)"
+# --- MÓDULO DE CAPTURA DO DISPOSITIVO CLIENTE (JAVASCRIPT) ---
+def capture_client_device_data():
+    """Injeta JavaScript no navegador do cliente para coletar os dados reais da interface/hardware do dispositivo logado."""
+    js_code = """
+    <script>
+    async function collectClientMetrics() {
+        const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || {};
+        
+        let clientData = {
+            userAgent: navigator.userAgent,
+            platform: navigator.platform,
+            language: navigator.language,
+            screenWidth: window.screen.width,
+            screenHeight: window.screen.height,
+            logicalCores: navigator.hardwareConcurrency || "Não informado",
+            deviceMemoryGB: navigator.deviceMemory || "Não suportado",
+            networkType: connection.effectiveType || "Desconhecido",
+            downlinkMbps: connection.downlink || "N/A",
+            rttMs: connection.rtt || "N/A",
+            saveData: connection.saveData ? "Ativo" : "Inativo"
+        };
 
-def analyze_environment_context(ip_address):
-    """Classifica dinamicamente o perfil do ambiente com base na faixa de IP."""
+        // Tenta obter IP público e informações de geolocalização do cliente
+        try {
+            const ipRes = await fetch('https://ipapi.co/json/');
+            const ipData = await ipRes.json();
+            clientData.clientPublicIp = ipData.ip || "Desconhecido";
+            clientData.org = ipData.org || "Desconhecido";
+            clientData.city = ipData.city || "Desconhecido";
+            clientData.region = ipData.region || "Desconhecido";
+            clientData.country = ipData.country_name || "Desconhecido";
+        } catch (e) {
+            clientData.clientPublicIp = "Falha ao obter (Bloqueado por AdBlock/CORS)";
+            clientData.org = "N/A";
+            clientData.city = "N/A";
+            clientData.region = "N/A";
+            clientData.country = "N/A";
+        }
+
+        // Envia os dados para a janela pai (Streamlit Session State)
+        window.parent.postMessage({
+            type: "streamlit:setComponentValue",
+            value: clientData
+        }, "*");
+    }
+
+    collectClientMetrics();
+    </script>
+    """
+    return components.html(js_code, height=0)
+
+# --- RECONHECIMENTO DE AMBIENTE DO CLIENTE ---
+def analyze_client_environment(ip_address):
     try:
         ip = ipaddress.ip_address(ip_address)
         if ip.is_loopback:
-            return "Ambiente Localhost / Desenvolvimento", "💻"
+            return "Localhost / Desenvolvimento Local", "💻"
         elif ip.is_private:
-            # Identificação pragmática baseada no escopo do IP privado
             if ip_address.startswith("192.168."):
-                return "Rede Doméstica / Pequeno Escritório (SOHO)", "🏠"
+                return "Rede Doméstica / SOHO", "🏠"
             elif ip_address.startswith("10."):
                 return "Rede Corporativa / Enterprise", "🏢"
             elif ip_address.startswith("172."):
-                return "Rede Corporativa / Sub-rede Virtual (Container/VPN)", "🏭"
-            return "Rede Privada Genérica", "🔒"
+                return "Rede Corporativa / Sub-rede Virtual", "🏭"
+            return "Rede Privada Local", "🔒"
         elif ip.is_global:
-            return "Servidor em Nuvem / Instância Externa", "☁️"
+            return "Conexão Externa / WAN / Provedor de Internet", "🌐"
         return "Ambiente Desconhecido", "❓"
     except Exception:
-        return "Desconhecido", "🌐"
+        return "Conexão Externa / WAN", "🌐"
 
-def get_active_network_context():
-    """Descobre a interface de rede fisicamente ativa conectada à rede atual."""
-    active_interface = None
-    local_ip = "127.0.0.1"
-    
-    try:
-        # Abre um socket UDP temporário para rota de saída default (não envia pacotes reais)
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
-        s.close()
-    except Exception:
-        pass
+# --- COMPONENTES DE VISUALIZAÇÃO DO DISPOSITIVO CLIENTE ---
+def render_client_device_dashboard(client_data):
+    st.subheader("📱 Dispositivo e Rede do Cliente Conectado")
+    st.info("Métricas coletadas diretamente do navegador e da interface do dispositivo que efetuou o login.")
 
-    # Identifica a interface associada ao IP ativo
-    interfaces = psutil.net_if_addrs()
-    for iface_name, addrs in interfaces.items():
-        for addr in addrs:
-            if addr.family == socket.AF_INET and addr.address == local_ip:
-                active_interface = iface_name
-                break
+    if not client_data:
+        st.warning("🔄 Coletando métricas do dispositivo do cliente... Aguarde um segundo.")
+        return
 
-    return active_interface, local_ip
+    # Mapeamento do Ambiente
+    client_ip = client_data.get("clientPublicIp", "N/A")
+    env_type, env_icon = analyze_client_environment(client_ip)
 
-# --- COMPONENTES VISUAIS E DE MONITORAMENTO ---
-def render_adaptive_header():
-    """Exibe o perfil adaptativo da rede detectada no topo do painel."""
-    active_iface, local_ip = get_active_network_context()
-    public_ip = get_public_ip()
-    env_type, env_icon = analyze_environment_context(local_ip)
+    st.markdown(f"#### {env_icon} Contexto do Local do Cliente: **{env_type}**")
 
-    st.markdown(f"### {env_icon} Contexto de Rede Detectado: **{env_type}**")
-    
+    # Métricas de Rede do Cliente
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Interface Ativa", active_iface or "Desconhecida")
-    col2.metric("IP Local (LAN)", local_ip)
-    col3.metric("IP Público (WAN)", public_ip)
-    
-    # Cálculo dinâmico do bloco de sub-rede
-    try:
-        interfaces = psutil.net_if_addrs()
-        netmask = "255.255.255.0"
-        if active_iface in interfaces:
-            for addr in interfaces[active_iface]:
-                if addr.family == socket.AF_INET:
-                    netmask = addr.netmask
-        
-        network_cidr = ipaddress.IPv4Network(f"{local_ip}/{netmask}", strict=False)
-        col4.metric("Sub-rede Detectada", str(network_cidr))
-    except Exception:
-        col4.metric("Sub-rede Detectada", "N/A")
+    col1.metric("IP de Conexão do Cliente", client_ip)
+    col2.metric("Tipo de Rede (Browser)", str(client_data.get("networkType", "N/A")).upper())
+    col3.metric("Banda Estimada (Downlink)", f"{client_data.get('downlinkMbps', 'N/A')} Mbps")
+    col4.metric("Latência RTT", f"{client_data.get('rttMs', 'N/A')} ms")
 
-def render_memory_metrics():
-    st.subheader("📊 Performance do Host")
-    try:
-        memory = psutil.virtual_memory()
-        cpu_usage = psutil.cpu_percent(interval=0.5)
-        
-        mem_percent = memory.percent
-        mem_available_mb = memory.available / (1024**2)
-        mem_total_gb = memory.total / (1024**3)
-        
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Uso de CPU", f"{cpu_usage}%")
-        c2.metric("Uso de RAM", f"{mem_percent}%")
-        c3.metric("RAM Livre", f"{mem_available_mb:.2f} MB")
-        c4.metric("RAM Total", f"{mem_total_gb:.2f} GB")
-        
-        st.progress(mem_percent / 100.0)
-        
-        if mem_percent > 85.0:
-            st.error("⚠️ **Alerta:** Uso de RAM em nível crítico (>85%).")
-        elif cpu_usage > 90.0:
-            st.warning("⚠️ **Alerta:** Alta ocupação de CPU (>90%).")
-        else:
-            st.success("✅ Recursos do servidor operando dentro dos parâmetros de estabilidade.")
+    st.divider()
+
+    # Hardware e Recursos do Dispositivo Cliente
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Núcleos CPU (Dispositivo)", client_data.get("logicalCores", "N/A"))
+    c2.metric("RAM Estimada (Dispositivo)", f"{client_data.get('deviceMemoryGB', 'N/A')} GB")
+    c3.metric("Resolução da Tela", f"{client_data.get('screenWidth')}x{client_data.get('screenHeight')}")
+    c4.metric("Modo Economia de Dados", client_data.get("saveData", "Inativo"))
+
+    st.divider()
+
+    # Detalhes de Localização do Provedor e Sistema Operacional
+    st.subheader("🌐 Detalhes do Provedor e Sistema do Cliente")
+    info_df = pd.DataFrame([
+        {"Parâmetro": "Provedor / Organização", "Valor": client_data.get("org", "N/A")},
+        {"Parâmetro": "Cidade / Região", "Valor": f"{client_data.get('city', 'N/A')} / {client_data.get('region', 'N/A')}"},
+        {"Parâmetro": "País", "Valor": client_data.get("country", "N/A")},
+        {"Parâmetro": "Sistema / Agente do Navegador", "Valor": client_data.get("userAgent", "N/A")},
+        {"Parâmetro": "Idioma do Sistema", "Valor": client_data.get("language", "N/A")},
+        {"Parâmetro": "Plataforma", "Valor": client_data.get("platform", "N/A")}
+    ])
+    st.dataframe(info_df, use_container_width=True)
+
+def render_server_metrics():
+    """Métricas do servidor hospedando a aplicação (visão do administrador)."""
+    with st.expander("🖥️ Métricas Adicionais do Servidor Web (Host)", expanded=False):
+        try:
+            memory = psutil.virtual_memory()
+            cpu_usage = psutil.cpu_percent(interval=0.5)
             
-    except Exception as e:
-        st.error(f"Erro ao acessar métricas do servidor: {e}")
-
-def render_network_metrics():
-    st.subheader("🌐 Mapeamento e Tráfego de Interfaces de Rede")
-    try:
-        interfaces = psutil.net_if_addrs()
-        io_counters = psutil.net_io_counters(pernic=True)
-        active_iface, _ = get_active_network_context()
-        
-        if not interfaces:
-            st.warning("Nenhuma interface de rede detectada.")
-            return
-
-        for interface, addrs in interfaces.items():
-            # Destaca visualmente a interface que está ativamente roteando tráfego
-            is_active = (interface == active_iface)
-            label = f"Interface: {interface} {'(CONECTADA AO AMBIENTE ATUAL)' if is_active else ''}"
-            
-            with st.expander(label, expanded=is_active):
-                if interface in io_counters:
-                    stats = io_counters[interface]
-                    bytes_sent_mb = stats.bytes_sent / (1024**2)
-                    bytes_recv_mb = stats.bytes_recv / (1024**2)
-                    
-                    t_col1, t_col2 = st.columns(2)
-                    t_col1.metric("📤 Total Enviado", f"{bytes_sent_mb:.2f} MB")
-                    t_col2.metric("📥 Total Recebido", f"{bytes_recv_mb:.2f} MB")
-                
-                ip_data = []
-                for addr in addrs:
-                    if addr.family == socket.AF_INET:
-                        ip_data.append({
-                            "Versão Protocolo": "IPv4",
-                            "Endereço IP": addr.address,
-                            "Máscara de Rede": addr.netmask or "N/A",
-                            "Endereço Broadcast": addr.broadcast or "N/A"
-                        })
-                    elif addr.family == socket.AF_INET6:
-                        ip_data.append({
-                            "Versão Protocolo": "IPv6",
-                            "Endereço IP": addr.address,
-                            "Máscara de Rede": addr.netmask or "N/A",
-                            "Endereço Broadcast": "N/A"
-                        })
-                
-                if ip_data:
-                    st.dataframe(pd.DataFrame(ip_data), use_container_width=True)
-                else:
-                    st.info("Nenhum endereço IP ativo vinculado nesta interface.")
-                    
-    except Exception as e:
-        st.error(f"Falha ao consultar interfaces de rede: {e}")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Uso de CPU (Servidor)", f"{cpu_usage}%")
+            c2.metric("Uso de RAM (Servidor)", f"{memory.percent}%")
+            c3.metric("RAM Livre (Servidor)", f"{memory.available / (1024**2):.2f} MB")
+        except Exception as e:
+            st.error(f"Erro ao acessar métricas do servidor: {e}")
 
 # --- DASHBOARD PRINCIPAL ---
 def dashboard_page():
-    st.sidebar.title("⚡ SysMonitor Cloud")
-    st.sidebar.markdown(f"**Sessão Ativa:** `{st.session_state.get('username', 'Admin')}`")
+    st.sidebar.title("⚡ SysMonitor Client")
+    st.sidebar.markdown(f"**Usuário Conectado:** `{st.session_state.get('username', 'Admin')}`")
     
     st.sidebar.divider()
-    st.sidebar.subheader("⚙️ Configurações Web")
-    auto_refresh = st.sidebar.checkbox("Habilitar Auto-Refresh", value=False)
-    refresh_interval = st.sidebar.slider("Intervalo de Atualização (s)", 2, 30, 5) if auto_refresh else None
+    st.sidebar.subheader("⚙️ Opções")
+    if st.sidebar.button("🔄 Atualizar Métricas do Cliente", use_container_width=True):
+        st.rerun()
 
     st.sidebar.divider()
     st.sidebar.button("🚪 Encerrar Sessão", on_click=logout, use_container_width=True)
 
-    st.title("🖥️ Dashboard Adaptativo de Infraestrutura de Rede")
-    st.caption("Visão dinamicamente ajustável ao ambiente local de execução.")
+    st.title("📱 Painel de Monitoramento do Dispositivo Conectado")
+    st.caption("Visão adaptativa focada na interface de rede e recursos do dispositivo do usuário logado.")
     
-    col_a, col_b = st.columns([8, 2])
-    with col_b:
-        if st.button("🔄 Recarregar Agora", use_container_width=True):
-            st.rerun()
-            
     st.divider()
-    
-    # Componentes em ordem de prioridade operacional
-    render_adaptive_header()
-    st.divider()
-    render_memory_metrics()
-    st.divider()
-    render_network_metrics()
 
-    if auto_refresh and refresh_interval:
-        time.sleep(refresh_interval)
-        st.rerun()
+    # Executa injeção JavaScript para obter dados do cliente
+    client_data = capture_client_device_data()
+
+    # Renderiza o painel centrado no cliente logado
+    render_client_device_dashboard(client_data)
+
+    st.divider()
+    
+    # Exibe métricas secundárias do servidor
+    render_server_metrics()
 
 # --- ROTEAMENTO E INICIALIZAÇÃO ---
 def main():
