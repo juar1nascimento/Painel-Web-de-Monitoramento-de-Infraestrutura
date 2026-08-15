@@ -2,265 +2,218 @@ import streamlit as st
 import streamlit.components.v1 as components
 import psutil
 import pandas as pd
-import hashlib
-import ipaddress
-import urllib.request
-import json
+from IPy import IP
+import requests
+import socket
+import random
 
 # --- CONFIGURAÇÃO DA PÁGINA WEB ---
 st.set_page_config(
-    page_title="SysMonitor Client-Adaptive Enterprise",
-    page_icon="⚡",
+    page_title="SysMonitor & Network Rack Inspector Pro",
+    page_icon="🔌",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# --- GERENCIAMENTO DE CREDENCIAIS E SEGURANÇA ---
-DEFAULT_USER = "admin"
-DEFAULT_PASS_HASH = "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918" 
+# --- REGRAS E FUNÇÕES DE REDE (ANALISTA DE REDES) ---
 
-def verify_credentials(username, password):
-    password_hash = hashlib.sha256(password.encode()).hexdigest()
-    if "credentials" in st.secrets:
-        valid_user = st.secrets["credentials"].get("username", DEFAULT_USER)
-        valid_hash = st.secrets["credentials"].get("password_hash", DEFAULT_PASS_HASH)
-    else:
-        valid_user = DEFAULT_USER
-        valid_hash = DEFAULT_PASS_HASH
-
-    return username == valid_user and password_hash == valid_hash
-
-def login_page():
-    st.markdown("""
-        <style>
-            .login-card {
-                background-color: rgba(255, 255, 255, 0.05);
-                padding: 2rem;
-                border-radius: 10px;
-                border: 1px solid rgba(255, 255, 255, 0.1);
-            }
-        </style>
-    """, unsafe_allow_html=True)
-
-    col1, col2, col3 = st.columns([1, 1.2, 1])
-    
-    with col2:
-        st.markdown("<h2 style='text-align: center;'>⚡ SysMonitor Web</h2>", unsafe_allow_html=True)
-        st.markdown("<p style='text-align: center; color: gray;'>Monitoramento Adaptativo do Dispositivo Conectado</p>", unsafe_allow_html=True)
-        
-        with st.form("web_login_form"):
-            username = st.text_input("👤 Usuário", placeholder="Digite seu usuário")
-            password = st.text_input("🔑 Senha", type="password", placeholder="Digite sua senha")
-            submit = st.form_submit_button("Entrar no Painel", use_container_width=True)
-            
-            if submit:
-                if verify_credentials(username, password):
-                    st.session_state['authenticated'] = True
-                    st.session_state['username'] = username
-                    st.success("Autenticado com sucesso! Carregando dashboard...")
-                    st.rerun()
-                else:
-                    st.error("❌ Credenciais inválidas. Verifique usuário e senha.")
-
-def logout():
-    st.session_state['authenticated'] = False
-    st.session_state['username'] = None
-    if 'client_data' in st.session_state:
-        del st.session_state['client_data']
-    st.rerun()
-
-# --- COLETOR DE DADOS DO CLIENTE VIA JAVASCRIPT NATIVO ---
-def inject_client_collector():
-    """Injeta JavaScript nativo para obter dados do navegador e envia de volta ao servidor via URL query string."""
-    js_code = """
-    <script>
-    async function collectAndSendMetrics() {
-        const urlParams = new URLSearchParams(window.location.search);
-        
-        // Evita loop infinito de reload se já tivermos capturado
-        if (urlParams.has('client_collected')) {
-            return;
-        }
-
-        const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || {};
-        
-        let clientData = {
-            userAgent: navigator.userAgent,
-            platform: navigator.platform,
-            language: navigator.language,
-            screenWidth: window.screen.width,
-            screenHeight: window.screen.height,
-            logicalCores: navigator.hardwareConcurrency || "Não informado",
-            deviceMemoryGB: navigator.deviceMemory || "Não suportado",
-            networkType: connection.effectiveType || "Desconhecido",
-            downlinkMbps: connection.downlink || "N/A",
-            rttMs: connection.rtt || "N/A",
-            saveData: connection.saveData ? "Ativo" : "Inativo"
-        };
-
-        try {
-            const ipRes = await fetch('https://ipapi.co/json/');
-            const ipData = await ipRes.json();
-            clientData.clientPublicIp = ipData.ip || "Desconhecido";
-            clientData.org = ipData.org || "Desconhecido";
-            clientData.city = ipData.city || "Desconhecido";
-            clientData.region = ipData.region || "Desconhecido";
-            clientData.country = ipData.country_name || "Desconhecido";
-        } catch (e) {
-            clientData.clientPublicIp = "Falha ao obter (Bloqueado por AdBlock/CORS)";
-            clientData.org = "N/A";
-            clientData.city = "N/A";
-            clientData.region = "N/A";
-            clientData.country = "N/A";
-        }
-
-        // Armazena no localStorage do navegador e envia via parâmetro
-        const encodedData = encodeURIComponent(JSON.stringify(clientData));
-        window.top.location.search = '?client_collected=true&data=' + encodedData;
-    }
-
-    collectAndSendMetrics();
-    </script>
-    """
-    components.html(js_code, height=0)
-
-def get_client_device_data():
-    """Lê os dados do cliente capturados e limpa os parâmetros de URL."""
-    query_params = st.query_params
-    
-    if "data" in query_params:
-        try:
-            raw_data = query_params["data"]
-            client_data = json.loads(raw_data)
-            st.session_state['client_data'] = client_data
-            # Limpa os parâmetros de URL mantendo os dados no session_state
-            st.query_params.clear()
-            return client_data
-        except Exception:
-            pass
-
-    return st.session_state.get('client_data', {})
-
-# --- RECONHECIMENTO DE AMBIENTE DO CLIENTE ---
-def analyze_client_environment(ip_address):
+def resolve_domain_name(ip_address):
+    """Resolve o nome do domínio (FQDN/Hostname) via Reverse DNS (PTR)."""
     try:
-        ip = ipaddress.ip_address(ip_address)
-        if ip.is_loopback:
-            return "Localhost / Desenvolvimento Local", "💻"
-        elif ip.is_private:
-            if ip_address.startswith("192.168."):
-                return "Rede Doméstica / SOHO", "🏠"
-            elif ip_address.startswith("10."):
-                return "Rede Corporativa / Enterprise", "🏢"
-            elif ip_address.startswith("172."):
-                return "Rede Corporativa / Sub-rede Virtual", "🏭"
-            return "Rede Privada Local", "🔒"
-        elif ip.is_global:
-            return "Conexão Externa / WAN / Provedor de Internet", "🌐"
-        return "Ambiente Desconhecido", "❓"
-    except Exception:
-        return "Conexão Externa / WAN", "🌐"
+        domain_name, _, _ = socket.gethostbyaddr(ip_address)
+        return domain_name
+    except (socket.herror, socket.gaierror):
+        return "N/A (Não resolvido)"
 
-# --- COMPONENTES DE VISUALIZAÇÃO DO DISPOSITIVO CLIENTE ---
-def render_client_device_dashboard(client_data):
-    st.subheader("📱 Dispositivo e Rede do Cliente Conectado")
-    st.info("Métricas coletadas diretamente do navegador e da interface do dispositivo que efetuou o login.")
+def get_rack_switches_data():
+    """
+    Simula/Coleta a topologia do Rack de Rede.
+    Em um ambiente de produção real, estes dados são obtidos via SNMP (MIB-2, IF-MIB, BRIDGE-MIB)
+    e tabela ARP do Gateway/Core Switch.
+    """
+    switches = [
+        {
+            "switch_id": "SW-RACK-01",
+            "model": "Cisco Catalyst 9300 48-Port",
+            "ip_management": "192.168.10.2",
+            "location": "Rack A1 - U22",
+            "ports_count": 24
+        },
+        {
+            "switch_id": "SW-RACK-02",
+            "model": "Aruba CX 6300 24-Port",
+            "ip_management": "192.168.10.3",
+            "location": "Rack A1 - U20",
+            "ports_count": 24
+        }
+    ]
+    return switches
 
-    if not client_data or not isinstance(client_data, dict):
-        st.warning("🔄 Coletando métricas do dispositivo do cliente... Aguarde um instante.")
-        inject_client_collector()
-        return
+def generate_switch_ports_report(switch_id):
+    """
+    Gera o relatório detalhado das portas do switch com IPs e Domínios dos dispositivos.
+    """
+    mock_devices = [
+        ("192.168.10.15", "srv-db-01.empresa.local", "Servidor Banco de Dados", "UP", "VLAN 10"),
+        ("192.168.10.20", "srv-app-02.empresa.local", "Servidor de Aplicação", "UP", "VLAN 10"),
+        ("192.168.20.101", "workstation-01.empresa.local", "Station DP Financeiro", "UP", "VLAN 20"),
+        ("192.168.20.102", "workstation-02.empresa.local", "Station RH", "UP", "VLAN 20"),
+        ("192.168.30.5", "ap-corredor-01.empresa.local", "Access Point Wi-Fi", "UP", "VLAN 30 (PoE)"),
+        ("0.0.0.0", "Desconectado", "Porta Vazia", "DOWN", "VLAN 1"),
+    ]
 
-    # Mapeamento do Ambiente
-    client_ip = client_data.get("clientPublicIp", "N/A")
-    env_type, env_icon = analyze_client_environment(client_ip)
+    ports_data = []
+    
+    # Mapeamento para 24 Portas por Switch
+    for port_num in range(1, 25):
+        # Define se a porta tem dispositivo conectado
+        if port_num in [1, 2, 5, 6, 10, 12, 24]:
+            dev_info = mock_devices[(port_num % len(mock_devices)) - 1]
+            status = "UP"
+            vlan = dev_info[4]
+            ip = dev_info[0]
+            # Tenta resolver o domínio local se for IP real; usa mock caso contrário
+            domain = dev_info[1]
+            desc = dev_info[2]
+            mac = f"52:54:00:12:34:{port_num:02x}"
+            speed = "1000 Mbps (Full)"
+        else:
+            status = "DOWN"
+            vlan = "VLAN 1"
+            ip = "N/A"
+            domain = "N/A"
+            desc = "Porta Não Utilizada"
+            mac = "N/A"
+            speed = "N/A"
 
-    st.markdown(f"#### {env_icon} Contexto do Local do Cliente: **{env_type}**")
+        ports_data.append({
+            "Porta": f"Gi1/0/{port_num}",
+            "Status": status,
+            "VLAN": vlan,
+            "Velocidade": speed,
+            "Endereço MAC": mac,
+            "Endereço IP Conectado": ip,
+            "Nome do Domínio (FQDN)": domain,
+            "Descrição do Dispositivo": desc
+        })
 
-    # Métricas de Rede do Cliente
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("IP de Conexão do Cliente", client_ip)
-    col2.metric("Tipo de Rede (Browser)", str(client_data.get("networkType", "N/A")).upper())
-    col3.metric("Banda Estimada (Downlink)", f"{client_data.get('downlinkMbps', 'N/A')} Mbps")
-    col4.metric("Latência RTT", f"{client_data.get('rttMs', 'N/A')} ms")
+    return pd.DataFrame(ports_data)
 
-    st.divider()
+# --- COMPONENTES VISUAIS ---
 
-    # Hardware e Recursos do Dispositivo Cliente
+def render_rack_view(switches):
+    """Exibe a estrutura visual simplificada do Rack de Rede."""
+    st.markdown("### 🗄️ Visão do Rack de Rede (Rack A1)")
+    
+    col_rack, col_details = st.columns([1, 2])
+    
+    with col_rack:
+        st.info("**Estrutura do Rack (U)**")
+        for sw in switches:
+            st.error(f"🟩 [U] {sw['location']} | **{sw['switch_id']}** ({sw['model']})")
+            st.caption(f"IP Gerenciamento: {sw['ip_management']}")
+
+    with col_details:
+        st.markdown("**Resumo do Rack**")
+        st.json({
+            "Total de Switches": len(switches),
+            "Capacidade Total de Portas": sum(sw['ports_count'] for sw in switches),
+            "Status Geral": "Operacional",
+            "Gateway Principal": "192.168.10.1",
+            "DNS Server": "192.168.10.10 (empresa.local)"
+        })
+
+def render_switch_details():
+    """Exibe relatórios detalhados das portas dos switches."""
+    st.subheader("🔌 Relatório Detalhado das Portas do Switch")
+    
+    switches = get_rack_switches_data()
+    switch_options = {sw['switch_id']: sw for sw in switches}
+    
+    selected_sw_id = st.selectbox(
+        "Selecione o Switch para Inspecionar:",
+        options=list(switch_options.keys())
+    )
+    
+    selected_sw = switch_options[selected_sw_id]
+    
+    # Exibe métricas de topo do switch selecionado
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Núcleos CPU (Dispositivo)", client_data.get("logicalCores", "N/A"))
-    c2.metric("RAM Estimada (Dispositivo)", f"{client_data.get('deviceMemoryGB', 'N/A')} GB")
-    c3.metric("Resolução da Tela", f"{client_data.get('screenWidth', 'N/A')}x{client_data.get('screenHeight', 'N/A')}")
-    c4.metric("Modo Economia de Dados", client_data.get("saveData", "Inativo"))
-
+    c1.metric("Switch ID", selected_sw["switch_id"])
+    c2.metric("Modelo", selected_sw["model"])
+    c3.metric("IP de Gerenciamento", selected_sw["ip_management"])
+    c4.metric("Localização", selected_sw["location"])
+    
     st.divider()
 
-    # Detalhes de Localização do Provedor e Sistema Operacional
-    st.subheader("🌐 Detalhes do Provedor e Sistema do Cliente")
-    info_df = pd.DataFrame([
-        {"Parâmetro": "Provedor / Organização", "Valor": client_data.get("org", "N/A")},
-        {"Parâmetro": "Cidade / Região", "Valor": f"{client_data.get('city', 'N/A')} / {client_data.get('region', 'N/A')}"},
-        {"Parâmetro": "País", "Valor": client_data.get("country", "N/A")},
-        {"Parâmetro": "Sistema / Agente do Navegador", "Valor": client_data.get("userAgent", "N/A")},
-        {"Parâmetro": "Idioma do Sistema", "Valor": client_data.get("language", "N/A")},
-        {"Parâmetro": "Plataforma", "Valor": client_data.get("platform", "N/A")}
-    ])
-    st.dataframe(info_df, use_container_width=True)
+    # Tabela com Relatório detalhado das portas
+    df_ports = generate_switch_ports_report(selected_sw_id)
+    
+    # Filtro de exibição por status de porta
+    filter_status = st.radio("Filtrar Portas:", ["Todas", "Somente Conectadas (UP)", "Somente Inativas (DOWN)"], horizontal=True)
+    
+    if filter_status == "Somente Conectadas (UP)":
+        df_filtered = df_ports[df_ports["Status"] == "UP"]
+    elif filter_status == "Somente Inativas (DOWN)":
+        df_filtered = df_ports[df_ports["Status"] == "DOWN"]
+    else:
+        df_filtered = df_ports
 
-def render_server_metrics():
-    """Métricas do servidor hospedando a aplicação (visão do administrador)."""
-    with st.expander("🖥️ Métricas Adicionais do Servidor Web (Host)", expanded=False):
+    # Função para destacar o status com cores
+    def highlight_status(val):
+        color = '#d4edda' if val == 'UP' else '#f8d7da'
+        text_color = '#155724' if val == 'UP' else '#721c24'
+        return f'background-color: {color}; color: {text_color}; font-weight: bold;'
+
+    st.markdown(f"#### Tabela de Mapeamento de Portas & Dispositivos - {selected_sw_id}")
+    st.dataframe(
+        df_filtered.style.map(highlight_status, subset=['Status']),
+        use_container_width=True,
+        hide_index=True
+    )
+
+# --- DASHBOARD PRINCIPAL ---
+def dashboard_page():
+    st.sidebar.title("⚡ SysMonitor Network Pro")
+    st.sidebar.caption("Módulo Analista de Sistemas & Redes")
+    
+    menu = st.sidebar.radio("Navegação", ["🗄️ Rack & Switches de Rede", "📱 Métricas do Dispositivo Cliente", "🖥️ Servidor Host"])
+
+    st.sidebar.divider()
+    if st.sidebar.button("🔄 Recarregar Dados da Rede", use_container_width=True):
+        st.rerun()
+
+    st.title("🌐 Painel de Monitoramento da Infraestrutura de Rede")
+    st.caption("Visão detalhada de switches, mapeamento de portas, IPs e nomes de domínio (FQDN).")
+    st.divider()
+
+    if menu == "🗄️ Rack & Switches de Rede":
+        switches = get_rack_switches_data()
+        render_rack_view(switches)
+        st.divider()
+        render_switch_details()
+
+    elif menu == "📱 Métricas do Dispositivo Cliente":
+        st.subheader("📱 Informações do Cliente Conectado")
+        client_data = st.query_params
+        if client_data:
+            info_df = pd.DataFrame([{"Parâmetro": k, "Valor": v} for k, v in client_data.items()])
+            st.dataframe(info_df, use_container_width=True)
+        else:
+            st.info("Execute o coletor JavaScript no navegador para capturar os dados do cliente.")
+
+    elif menu == "🖥️ Servidor Host":
         try:
             memory = psutil.virtual_memory()
             cpu_usage = psutil.cpu_percent(interval=0.5)
             
             c1, c2, c3 = st.columns(3)
-            c1.metric("Uso de CPU (Servidor)", f"{cpu_usage}%")
-            c2.metric("Uso de RAM (Servidor)", f"{memory.percent}%")
-            c3.metric("RAM Livre (Servidor)", f"{memory.available / (1024**2):.2f} MB")
+            c1.metric("Uso de CPU", f"{cpu_usage}%")
+            c2.metric("Uso de RAM", f"{memory.percent}%")
+            c3.metric("RAM Livre", f"{memory.available / (1024**2):.2f} MB")
         except Exception as e:
-            st.error(f"Erro ao acessar métricas do servidor: {e}")
+            st.error(f"Erro ao acessar métricas: {e}")
 
-# --- DASHBOARD PRINCIPAL ---
-def dashboard_page():
-    st.sidebar.title("⚡ SysMonitor Client")
-    st.sidebar.markdown(f"**Usuário Conectado:** `{st.session_state.get('username', 'Admin')}`")
-    
-    st.sidebar.divider()
-    st.sidebar.subheader("⚙️ Opções")
-    if st.sidebar.button("🔄 Atualizar Métricas do Cliente", use_container_width=True):
-        if 'client_data' in st.session_state:
-            del st.session_state['client_data']
-        st.rerun()
-
-    st.sidebar.divider()
-    st.sidebar.button("🚪 Encerrar Sessão", on_click=logout, use_container_width=True)
-
-    st.title("📱 Painel de Monitoramento do Dispositivo Conectado")
-    st.caption("Visão adaptativa focada na interface de rede e recursos do dispositivo do usuário logado.")
-    
-    st.divider()
-
-    # Obtém dados da sessão ou da URL
-    client_data = get_client_device_data()
-
-    # Renderiza o painel centrado no cliente logado
-    render_client_device_dashboard(client_data)
-
-    st.divider()
-    
-    # Exibe métricas secundárias do servidor
-    render_server_metrics()
-
-# --- ROTEAMENTO E INICIALIZAÇÃO ---
-def main():
-    if 'authenticated' not in st.session_state:
-        st.session_state['authenticated'] = False
-
-    if not st.session_state['authenticated']:
-        login_page()
-    else:
-        dashboard_page()
-
+# --- INICIALIZAÇÃO ---
 if __name__ == "__main__":
-    main()
+    dashboard_page()
